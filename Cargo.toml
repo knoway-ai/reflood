@@ -1,0 +1,46 @@
+[package]
+name = "reflood"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+authors = ["Reflood Contributors"]
+description = "An open-loop load tester for HTTP and LLM APIs: each request leaves on schedule, so a stalled target shows in the percentiles."
+keywords = ["replay", "load-testing", "http", "benchmark", "llm"]
+categories = ["command-line-utilities", "development-tools::testing", "web-programming"]
+readme = "README.md"
+repository = "https://github.com/knoway-ai/reflood"
+autotests = false
+exclude = ["/.github", "/scripts"]
+
+[dependencies]
+anyhow = "1"
+blake2 = "0.10"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+hdrhistogram = { version = "7.5.4", default-features = false }
+ipnet = "2"
+jiff = { version = "1", default-features = false, features = ["std"] }
+libc = "0.2.189"
+mimalloc = "0.1.52"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+toml = { version = "1.1.8", features = ["preserve_order"] }
+zstd = "0.14"
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process"] }
+tokio-stream = "0.1"
+
+[[test]]
+name = "replay"
+path = "tests/replay.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"

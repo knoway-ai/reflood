@@ -1,0 +1,15 @@
+# HTTP timings plus streaming: time to first token, inter-token gaps, decode time, output tokens, tokens per second.
+
+[metrics]
+total = { timer = ["sent", "end"] }
+headers = { timer = ["sent", "headers"] }
+first_byte = { timer = ["sent", "first_byte"] }
+ttft = { timer = ["sent", "first:token"] }
+itl = { gaps = "token" }
+decode = { timer = ["first:token", "end"] }
+output_tokens = { value = [{ event = "last:usage", json = "/usage/completion_tokens" }, { body_json = "/usage/completion_tokens" }] }
+tokens_per_s = { ratio = ["output_tokens", "decode"] }
+
+[events]
+token = { sse_json = "/choices/0/delta/content", non_empty = true }
+usage = { sse_json = "/usage/completion_tokens" }

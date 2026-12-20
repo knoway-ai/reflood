@@ -1,0 +1,6 @@
+# HTTP timings: total time, time to headers, and time to first byte.
+
+[metrics]
+total = { timer = ["sent", "end"] }
+headers = { timer = ["sent", "headers"] }
+first_byte = { timer = ["sent", "first_byte"] }
