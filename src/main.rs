@@ -6,6 +6,7 @@ mod corpus;
 mod generate;
 mod guard;
 mod hist;
+mod live;
 mod metrics;
 mod ports;
 mod probe;
@@ -278,6 +279,9 @@ struct RunArgs {
     /// is the `http` mode.
     #[arg(long = "metrics", value_name = "FILE_OR_MODE")]
     metric_inputs: Vec<String>,
+    /// Do not draw the live view on a terminal.
+    #[arg(long)]
+    no_live: bool,
 }
 
 fn main() -> ExitCode {
@@ -634,6 +638,8 @@ struct Metrics {
     sent: AtomicU64,
     inflight: AtomicU64,
     max_inflight: AtomicU64,
+    /// The highest count since the live view last read it.
+    peak: AtomicU64,
     calls: AtomicU64,
     errors: AtomicU64,
 }
@@ -642,6 +648,9 @@ impl Metrics {
     fn enter(&self) {
         let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_inflight.fetch_max(now, Ordering::SeqCst);
+        if now > self.peak.load(Ordering::Relaxed) {
+            self.peak.fetch_max(now, Ordering::Relaxed);
+        }
     }
     fn leave(&self) {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
@@ -1304,6 +1313,59 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
             report::fmt_dur(f64::from(args.control_passes - 1) * args.probe_every_secs as f64)
         );
     }
+    let plan = Arc::new(plan);
+    let base_set = load_metric_set(&["http".to_string()])?;
+    let shown: Vec<(usize, &metrics::Metric)> = metric_set
+        .metrics()
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.kind_word() != "gaps" && !base_set.metrics().iter().any(|b| b.name() == m.name())
+        })
+        .take(3)
+        .collect();
+    let live_stats = Arc::new(std::sync::Mutex::new(collect::LiveStats::new(
+        &shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        Arc::clone(&plan),
+        args.slow_path_prefix.clone(),
+    )));
+    let guard_status = Arc::new(Mutex::new(
+        if guard_floor.is_some() {
+            "waiting"
+        } else {
+            "off"
+        }
+        .to_string(),
+    ));
+    let corpus_5xx = corpus::count_5xx(&records[ramp_len..]);
+    let pool_count = per_client.len().max(1);
+    let first = match (args.control_passes, args.warm_connections) {
+        (0, 0) => live::Phase::Replay,
+        (0, n) => live::Phase::WarmUp {
+            connections: pool_count * n,
+        },
+        (passes, _) => live::Phase::Control { done: 0, passes },
+    };
+    let live = live::Live::start(
+        live::mode(args.no_live),
+        first,
+        live::Source {
+            label: label.clone(),
+            metrics: Arc::clone(&metrics),
+            plan: Arc::clone(&plan),
+            ramp: Duration::from_secs_f64(args.ramp_secs),
+            stats: Arc::clone(&live_stats),
+            shown: shown
+                .iter()
+                .map(|(_, m)| (m.name().to_string(), m.unit().to_string()))
+                .collect(),
+            rules: cfg,
+            routes: routes.clone(),
+            samples: Arc::clone(&samples),
+            guard: Arc::clone(&guard_status),
+            corpus_5xx,
+        },
+    );
     let control_start = Instant::now();
     let mut dead_passes = 0u32;
     for pass in 1..=args.control_passes {
@@ -1325,11 +1387,16 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
             dead_passes = 0;
         }
         samples.lock().await.extend(got);
+        live.phase(live::Phase::Control {
+            done: pass,
+            passes: args.control_passes,
+        });
         if dead_passes >= 3 {
             let verdict = Verdict::TargetDown(format!(
                 "3 probe passes in a row could not reach {}",
                 args.base
             ));
+            drop(live);
             println!("# reflood {} \u{2014} {}", args.label, verdict.label());
             println!("reason: {}", verdict.reason());
             return Ok(verdict);
@@ -1343,7 +1410,9 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
         } else {
             per_client.values().cloned().collect()
         };
-        let pool_count = pools.len();
+        live.phase(live::Phase::WarmUp {
+            connections: pool_count * args.warm_connections,
+        });
         let warm_timeout = timeout.min(WARM_TIMEOUT);
         let w = warm_up(pools, args.warm_connections, &ctx, warm_timeout).await;
         let per_pool = if pool_count > 1 {
@@ -1351,15 +1420,15 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
         } else {
             String::new()
         };
-        println!(
+        live.notes().print(format!(
             "warm-up: {} of {} connections opened in {:.2} s{per_pool}",
             w.opened, w.requested, w.secs
-        );
+        ));
         if w.errors > 0 {
-            eprintln!(
+            live.notes().warn(format!(
                 "reflood: warning: warm-up: {} of {} requests got no answer; the run goes on",
                 w.errors, w.requested
-            );
+            ));
         }
         Some(w)
     } else {
@@ -1367,7 +1436,6 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
     };
 
     let records = Arc::new(records);
-    let plan = Arc::new(plan);
     let replay_start = Instant::now();
     let replay_start_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1375,6 +1443,7 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
     let ramp_end = replay_start + Duration::from_secs_f64(args.ramp_secs);
     let (stop_tx, stop_rx) = watch::channel(false);
     let (out_tx, out_rx) = mpsc::unbounded_channel::<collect::Sent>();
+    live.replay(replay_start.into_std());
 
     let probe_task = tokio::spawn(spawn_probe(
         probe_client.clone(),
@@ -1386,17 +1455,10 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
         (args.ramp_secs > 0.0).then_some(ramp_end),
         stop_tx.clone(),
         stop_rx.clone(),
+        live.notes(),
     ));
 
     let guard_rows = Arc::new(Mutex::new(Vec::<GuardRow>::new()));
-    let guard_status = Arc::new(Mutex::new(
-        if guard_floor.is_some() {
-            "waiting"
-        } else {
-            "off"
-        }
-        .to_string(),
-    ));
     let guard_task = if let Some(min) = guard_floor {
         Some(tokio::spawn(spawn_guard(
             GuardTask {
@@ -1415,6 +1477,7 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
                 stopper: Arc::clone(&stopper),
                 stop_tx: stop_tx.clone(),
                 stop_rx: stop_rx.clone(),
+                notes: live.notes(),
             },
             guard_client,
         )))
@@ -1426,19 +1489,22 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
         out_rx,
         RunStats::new(&metric_set)
             .with_slow_prefix(args.slow_path_prefix.clone())
-            .with_cap(args.max_in_flight.is_some()),
+            .with_cap(args.max_in_flight.is_some())
+            .with_live(live.is_on().then_some(live_stats)),
         rows,
     );
 
-    let ticker = tokio::spawn(progress(Progress {
-        metrics: Arc::clone(&metrics),
-        total: records.len() as u64,
-        routes: routes.clone(),
-        samples: Arc::clone(&samples),
-        rules: cfg,
-        guard_status: Arc::clone(&guard_status),
-        stop_rx: stop_rx.clone(),
-    }));
+    let ticker = (!live.is_on()).then(|| {
+        tokio::spawn(progress(Progress {
+            metrics: Arc::clone(&metrics),
+            total: records.len() as u64,
+            routes: routes.clone(),
+            samples: Arc::clone(&samples),
+            rules: cfg,
+            guard_status: Arc::clone(&guard_status),
+            stop_rx: stop_rx.clone(),
+        }))
+    });
 
     let sends = {
         let records = Arc::clone(&records);
@@ -1491,6 +1557,7 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
         .await?
     };
 
+    live.phase(live::Phase::Drain);
     sends.wait().await;
     let replay_secs = replay_start.elapsed().as_secs_f64();
     let _ = stop_tx.send(true);
@@ -1501,7 +1568,10 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
     if let Some(g) = guard_task {
         let _ = g.await;
     }
-    ticker.abort();
+    if let Some(t) = ticker {
+        t.abort();
+    }
+    drop(live);
 
     let main_records = &records[ramp_len..];
     let ramp = (args.ramp_secs > 0.0).then(|| run_stats.ramp_block(args.ramp_secs, ramp_until));
@@ -1518,7 +1588,6 @@ async fn cmd_run(args: RunArgs) -> Result<Verdict> {
     let slow = run_stats.slow_path();
     let lag_p99 = run_stats.lag_p99();
     let replay_5xx = run_stats.replay_5xx();
-    let corpus_5xx = corpus::count_5xx(main_records);
     let input = RuleInput {
         slow: &slow,
         replay_5xx,
@@ -1706,6 +1775,7 @@ async fn spawn_probe(
     ramp_end: Option<Instant>,
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
+    notes: live::Notes,
 ) -> u64 {
     let ramp_end = ramp_end.map(Instant::into_std);
     let start = Instant::now();
@@ -1720,9 +1790,9 @@ async fn spawn_probe(
         let deadline = start + period.mul_f64(f64::from(tick));
         if Instant::now() > deadline {
             dropped += 1;
-            eprintln!(
+            notes.warn(format!(
                 "reflood: warning: probe tick {tick} dropped: the previous pass was still running"
-            );
+            ));
             continue;
         }
         tokio::select! {
@@ -1761,6 +1831,7 @@ struct GuardTask {
     stopper: Arc<Mutex<Option<Verdict>>>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
+    notes: live::Notes,
 }
 
 async fn spawn_guard(mut task: GuardTask, client: reqwest::Client) {
@@ -1799,7 +1870,8 @@ async fn spawn_guard(mut task: GuardTask, client: reqwest::Client) {
             }
         }
         let outcome = if let Some(reason) = &failed {
-            eprintln!("reflood: warning: guard scrape failed: {reason}");
+            task.notes
+                .warn(format!("reflood: warning: guard scrape failed: {reason}"));
             state.scrape_failed()
         } else {
             state.sample(start.elapsed().as_secs_f64(), values)

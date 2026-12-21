@@ -584,6 +584,141 @@ async fn the_example_corpus_passes_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_with_stderr_on_a_pipe_prints_no_escape_code() {
+    let mock = Mock::start().await;
+    let dir = workdir("pipe");
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/small.jsonl");
+    let out = dir.join("out");
+    let res = reflood(&[
+        "run",
+        "--corpus",
+        corpus.to_str().unwrap(),
+        "--base",
+        &mock.base(),
+        "--label",
+        "pipe",
+        "--out",
+        out.to_str().unwrap(),
+        "--control-passes",
+        "0",
+    ])
+    .await;
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert_eq!(res.status.code(), Some(0), "stderr: {stderr}");
+    assert!(!stdout.contains('\x1b'), "stdout: {stdout}");
+    assert!(!stderr.contains('\x1b'), "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        13,
+        "3 plan lines, 9 summary lines, the report path: {stdout}"
+    );
+    assert!(lines[0].starts_with("window:  "), "{stdout}");
+    assert!(lines[2].starts_with("records: 60"), "{stdout}");
+    assert_eq!(lines[3], "# reflood pipe \u{2014} PASS", "{stdout}");
+    assert!(lines[12].starts_with("report: "), "{stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_on_a_terminal_draws_the_view_and_keeps_the_summary() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mock = Mock::start().await;
+    let dir = workdir("pty");
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/small.jsonl");
+    let out = dir.join("out");
+    // std opens with O_CLOEXEC, so the children of other tests do not get
+    // the terminal.
+    let open = |path: &str| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).custom_flags(libc::O_NOCTTY);
+        options.open(path).expect(path)
+    };
+    let master = open("/dev/ptmx");
+    let fd = master.as_raw_fd();
+    let mut name = [0 as libc::c_char; 64];
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the calls take the open master fd; ptsname_r writes at most
+    // `name.len()` bytes, and the ioctl reads one `winsize`.
+    let rc = unsafe {
+        libc::grantpt(fd)
+            | libc::unlockpt(fd)
+            | libc::ptsname_r(fd, name.as_mut_ptr(), name.len())
+            | libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size)
+    };
+    assert_eq!(rc, 0, "pty: {}", std::io::Error::last_os_error());
+    // SAFETY: ptsname_r ends the name with a NUL.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let slave = open(name.to_str().expect("a pty name"));
+    let reader = std::thread::spawn(move || {
+        let mut tty = master;
+        let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+        // The read fails once the last fd of the other side closes.
+        while let Ok(n @ 1..) = tty.read(&mut buf) {
+            seen.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_reflood"));
+    cmd.args([
+        "run",
+        "--corpus",
+        corpus.to_str().unwrap(),
+        "--base",
+        &mock.base(),
+        "--label",
+        "pty",
+        "--out",
+        out.to_str().unwrap(),
+        "--control-passes",
+        "2",
+        "--probe-every-secs",
+        "1",
+    ])
+    .env("TERM", "xterm")
+    .env_remove("NO_COLOR")
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::from(slave));
+    let child = cmd.spawn().expect("start reflood");
+    drop(cmd);
+    let res = child.wait_with_output().await.expect("run reflood");
+    let tty = reader.join().expect("the reader thread");
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert_eq!(res.status.code(), Some(0), "terminal: {tty:?}");
+
+    for part in [
+        "\x1b[1mreflood pty\x1b[0m   control   pass 1 / 2",
+        "   replay   ",
+        "\x1b[2msent       \x1b[0m",
+        "\x1b[2mpeak\x1b[0m",
+    ] {
+        assert!(tty.contains(part), "no {part:?} in {tty:?}");
+    }
+    // The last frame erases the panel; a late note may print in it.
+    let up = tty.rfind("\r\x1b[").expect("a frame");
+    let erase = &tty[up..];
+    assert!(
+        erase.ends_with("\x1b[J") && !erase.contains("reflood pty"),
+        "the panel goes at the end: {tty:?}"
+    );
+    assert!(!stdout.contains('\x1b'), "stdout: {stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 14, "{stdout}");
+    assert!(lines[3].starts_with("control: 2 probe passes"), "{stdout}");
+    assert_eq!(lines[4], "# reflood pty \u{2014} PASS", "{stdout}");
+    assert!(lines[13].starts_with("report: "), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_user_agent_follows_the_record_not_the_client() {
     let mock = Mock::start().await;
     let dir = workdir("ua");

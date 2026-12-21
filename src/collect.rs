@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc;
@@ -10,6 +12,7 @@ use tokio::task::JoinHandle;
 use crate::Outcome;
 use crate::corpus::Record;
 use crate::hist::Hist;
+use crate::live;
 use crate::metrics::{self, MetricSet};
 use crate::report::{Cap, MetricLimit, MetricRow, Ramp, SlowPath, UaRow, csv_line};
 use crate::stream::{GapPool, StreamDefs};
@@ -27,6 +30,113 @@ pub struct RunStats {
     classes: BTreeMap<String, ClassStats>,
     lag: Hist,
     cap: Option<CapStats>,
+    live: Option<Arc<Mutex<LiveStats>>>,
+}
+
+/// The numbers of the live view, over the same outcomes as the report: the
+/// ramp stays out.
+#[derive(Debug, Default)]
+pub struct LiveStats {
+    classes: [u64; 4],
+    ms: Hist,
+    metrics: Vec<(usize, Hist)>,
+    plan: Arc<Vec<Duration>>,
+    slices: Vec<Hist>,
+    lag: Hist,
+    replay_5xx: u64,
+    replay_errors: u64,
+    slow_prefix: Option<String>,
+    slow: Hist,
+}
+
+impl LiveStats {
+    #[must_use]
+    pub fn new(slots: &[usize], plan: Arc<Vec<Duration>>, slow_prefix: Option<String>) -> Self {
+        Self {
+            metrics: slots.iter().map(|&i| (i, Hist::new())).collect(),
+            plan,
+            slices: vec![Hist::new(); live::SLICES],
+            slow_prefix,
+            ..Self::default()
+        }
+    }
+
+    fn fold(&mut self, o: &Outcome) {
+        self.lag.record(o.lag_ms);
+        if o.in_ramp {
+            return;
+        }
+        self.replay_5xx += u64::from(o.final_status.is_some_and(|s| (500..600).contains(&s)));
+        if self
+            .slow_prefix
+            .as_ref()
+            .is_some_and(|p| o.uri.starts_with(p.as_str()))
+        {
+            self.slow.record(o.ms);
+        }
+        if let Some(n) = o
+            .final_status
+            .and_then(|s| usize::from(s / 100).checked_sub(2))
+            .and_then(|i| self.classes.get_mut(i))
+        {
+            *n += 1;
+        }
+        self.replay_errors += u64::from(o.error_kind.is_some());
+        self.ms.record(o.ms);
+        let due = self.plan.get(o.index).map_or(0.0, Duration::as_secs_f64);
+        let end = due + (o.cap_wait_ms + o.lag_ms + o.ms) / 1000.0;
+        let planned = self.plan.last().map_or(0.0, Duration::as_secs_f64);
+        let frac = if planned > 0.0 { end / planned } else { 1.0 };
+        self.slices[live::slice_of(frac)].record(o.ms);
+        for (slot, hist) in &mut self.metrics {
+            if let Some(Some(v)) = o.metric_values.get(*slot) {
+                hist.record(*v);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn classes(&self) -> [u64; 4] {
+        self.classes
+    }
+
+    #[must_use]
+    pub fn replay_errors(&self) -> u64 {
+        self.replay_errors
+    }
+
+    #[must_use]
+    pub fn latency(&self) -> [Option<f64>; 3] {
+        [0.50, 0.99, 1.0].map(|p| self.ms.quantile(p))
+    }
+
+    #[must_use]
+    pub fn slice_p99(&self) -> Vec<Option<f64>> {
+        self.slices.iter().map(|h| h.quantile(0.99)).collect()
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> Vec<[Option<f64>; 2]> {
+        self.metrics
+            .iter()
+            .map(|(_, h)| [h.quantile(0.50), h.quantile(0.99)])
+            .collect()
+    }
+
+    #[must_use]
+    pub fn replay_5xx(&self) -> u64 {
+        self.replay_5xx
+    }
+
+    #[must_use]
+    pub fn lag_p99(&self) -> Option<f64> {
+        self.lag.quantile(0.99)
+    }
+
+    #[must_use]
+    pub fn slow_path(&self) -> SlowPath {
+        slow_path(self.slow_prefix.as_ref(), &self.slow)
+    }
 }
 
 #[derive(Default)]
@@ -60,7 +170,14 @@ impl RunStats {
             classes: BTreeMap::new(),
             lag: Hist::new(),
             cap: None,
+            live: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_live(mut self, live: Option<Arc<Mutex<LiveStats>>>) -> Self {
+        self.live = live;
+        self
     }
 
     #[must_use]
@@ -76,6 +193,9 @@ impl RunStats {
     }
 
     pub fn fold(&mut self, o: &Outcome) {
+        if let Some(live) = &self.live {
+            live.lock().unwrap_or_else(PoisonError::into_inner).fold(o);
+        }
         self.lag.record(o.lag_ms);
         if o.in_ramp {
             self.ramp_requests += 1;
@@ -166,28 +286,7 @@ impl RunStats {
 
     #[must_use]
     pub fn slow_path(&self) -> SlowPath {
-        let Some(prefix) = &self.slow_prefix else {
-            return SlowPath {
-                prefix: None,
-                n: 0,
-                p50_ms: None,
-                max_ms: None,
-                note: "no --slow-path-prefix given: the rule passes with nothing to check"
-                    .to_string(),
-            };
-        };
-        let note = if self.slow.count() == 0 {
-            format!("no request matched {prefix}: the rule passes with nothing to check")
-        } else {
-            String::new()
-        };
-        SlowPath {
-            prefix: Some(prefix.clone()),
-            n: self.slow.count(),
-            p50_ms: self.slow.quantile(0.50),
-            max_ms: self.slow.quantile(1.0),
-            note,
-        }
+        slow_path(self.slow_prefix.as_ref(), &self.slow)
     }
 
     #[must_use]
@@ -245,6 +344,30 @@ const FIXED_COLUMNS: [&str; 14] = [
     "corpus_status",
     "error",
 ];
+
+fn slow_path(prefix: Option<&String>, slow: &Hist) -> SlowPath {
+    let Some(prefix) = prefix else {
+        return SlowPath {
+            prefix: None,
+            n: 0,
+            p50_ms: None,
+            max_ms: None,
+            note: "no --slow-path-prefix given: the rule passes with nothing to check".to_string(),
+        };
+    };
+    let note = if slow.count() == 0 {
+        format!("no request matched {prefix}: the rule passes with nothing to check")
+    } else {
+        String::new()
+    };
+    SlowPath {
+        prefix: Some(prefix.clone()),
+        n: slow.count(),
+        p50_ms: slow.quantile(0.50),
+        max_ms: slow.quantile(1.0),
+        note,
+    }
+}
 
 pub struct Rows {
     out: BufWriter<File>,
@@ -669,6 +792,102 @@ mod tests {
             metric_row_set(&set, &direct, 2.0, &limits),
             "the thread folds like `fold`"
         );
+    }
+
+    #[test]
+    fn the_live_stats_give_the_numbers_of_the_report() {
+        let plan = (0..=60).map(Duration::from_secs).collect();
+        let live = Arc::new(Mutex::new(LiveStats::new(&[0], Arc::new(plan), None)));
+        let mut stats = RunStats::new(&set()).with_live(Some(Arc::clone(&live)));
+        let statuses = [200, 204, 301, 404, 503, 502, 99, 600];
+        for (i, status) in (5u32..).zip(statuses.iter().cycle().take(16)) {
+            let mut o = outcome(i);
+            o.final_status = Some(*status);
+            o.ms = f64::from(i) * 3.0;
+            if i % 6 == 0 {
+                o.final_status = None;
+                o.error_kind = Some("timeout");
+            }
+            stats.fold(&o);
+        }
+        let live = live.lock().unwrap();
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "ts": 0.0, "duration": 0.0, "method": "GET", "uri": "/", "client": "c", "ua_class": "",
+        }))
+        .expect("a record");
+        let row = stats.ua_rows(&[record]).remove(0);
+        let mut classes = [0u64; 4];
+        for (status, n) in &row.now {
+            if let Some(c) = status
+                .parse::<usize>()
+                .ok()
+                .and_then(|s| (s / 100).checked_sub(2))
+                .and_then(|c| classes.get_mut(c))
+            {
+                *c += n;
+            }
+        }
+        assert_eq!(live.classes(), classes);
+        assert_eq!(live.classes(), [2, 1, 1, 2], "the ramp stays out");
+        assert_eq!(live.latency(), [row.p50_ms, row.p99_ms, row.max_ms]);
+        assert_eq!((live.replay_errors(), stats.replay_errors()), (2, 2));
+        let report = stats.metrics[0].stats(&["p50".into(), "p99".into()], 1.0);
+        assert_eq!(
+            live.metrics()[0].map(Option::unwrap),
+            [report[0].value, report[1].value]
+        );
+    }
+
+    #[test]
+    fn a_live_slice_holds_the_answers_that_end_in_it() {
+        let plan = (0..=60).map(Duration::from_secs).collect();
+        let live = Arc::new(Mutex::new(LiveStats::new(&[], Arc::new(plan), None)));
+        let mut stats = RunStats::new(&set()).with_live(Some(Arc::clone(&live)));
+        for (i, ms) in (10u32..).zip([20.0, 20.0, 30.0, 40.0, 50.0, 0.0, 60.0]) {
+            let mut o = outcome(i);
+            o.ms = ms;
+            o.index = 10 * (i as usize - 10);
+            o.lag_ms = 400.0;
+            o.cap_wait_ms = 100.0;
+            stats.fold(&o);
+        }
+        let mut ramp = outcome(1);
+        ramp.index = 35;
+        stats.fold(&ramp);
+        let p99 = live.lock().unwrap().slice_p99();
+        let at = |secs: f64| p99[live::slice_of(secs / 60.0)];
+        assert_eq!(at(0.5), Some(20.0));
+        assert_eq!(at(10.5), Some(20.0));
+        assert_eq!(at(50.5), Some(0.0));
+        assert_eq!(at(60.0), Some(60.0), "a late end goes in the last slice");
+        assert_eq!(at(35.0), None, "the ramp stays out");
+        assert_eq!(p99.iter().flatten().count(), 7);
+    }
+
+    #[test]
+    fn the_live_rule_inputs_match_the_run_statistics() {
+        let prefix = Some("/slow".to_string());
+        let live = LiveStats::new(&[], Arc::new(Vec::new()), prefix.clone());
+        let live = Arc::new(Mutex::new(live));
+        let mut stats = RunStats::new(&set())
+            .with_slow_prefix(prefix)
+            .with_live(Some(Arc::clone(&live)));
+        for i in 0..40u32 {
+            let mut o = outcome(i);
+            o.lag_ms = f64::from(i % 9);
+            o.ms = f64::from(i * 3);
+            o.uri = if i % 3 == 0 { "/slow/a" } else { "/fast" }.to_string();
+            o.final_status = (i % 4 != 0).then_some(if i % 5 == 0 { 503 } else { 200 });
+            o.error_kind = (i % 4 == 0).then_some("connect");
+            stats.fold(&o);
+        }
+        let live = live.lock().unwrap();
+        assert_eq!((live.replay_5xx(), live.replay_errors()), (5, 7));
+        assert_eq!(live.replay_5xx(), stats.replay_5xx());
+        assert_eq!(live.replay_errors(), stats.replay_errors());
+        assert_eq!(live.lag_p99(), stats.lag_p99());
+        assert_eq!(live.slow_path(), stats.slow_path());
+        assert_eq!(live.slow_path().n, 10, "the ramp stays out");
     }
 
     #[tokio::test]

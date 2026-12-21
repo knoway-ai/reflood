@@ -435,7 +435,8 @@ fn lag_ms(v: Option<f64>) -> String {
     v.map_or_else(|| "n/a".to_string(), |x| format!("{x:.0} ms"))
 }
 
-fn ms(v: Option<f64>) -> String {
+#[must_use]
+pub fn ms(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_string(), |x| format!("{x:.0}"))
 }
 
