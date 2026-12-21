@@ -50,8 +50,22 @@ reflood run \
 | `--max METRIC:STAT=VALUE` | — | a statistic a run may not exceed, in the metric's unit; repeatable |
 | `--min METRIC:STAT=VALUE` | — | a statistic a run may not fall below, in the metric's unit; repeatable |
 | `--dry-run` | off | print the plan and exit; sends nothing |
+| `--no-live` | off | do not draw the [live view](#live-view) |
 
 The ramp, the warm-up and the cap have [their own page](load-shape.md). The probe, the guard and the verdict are in [the pass rules](pass-rules.md).
+
+## Live view
+
+On a terminal, `reflood run` draws a live view on stderr and redraws it four times a second. The view shows:
+
+- the phase (control, warm-up, ramp, replay or drain) and its progress
+- the sends: done, planned, behind the plan, the rate and the requests in flight
+- the answers by status class, the errors and the latency, without the ramp
+- at most three metrics of the `--metrics` set, except `gaps` and the `http` mode
+- the p99 latency and the highest in-flight count over the replay, as curves with a scale to 3 times the median; a slow slice turns yellow, then red
+- the pass rules so far, except the metric limits, and the guard state
+
+The view is on when stderr is a terminal of at least 80 columns and 11 rows, and `TERM` is not `dumb`. A `NO_COLOR` that is not empty turns the colors off. `--no-live` turns the view off. Without the view, the run prints one progress line on stderr every 60 seconds. At the end, the view goes away and the run prints its summary.
 
 ## Metric limits
 
