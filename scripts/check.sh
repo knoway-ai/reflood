@@ -21,6 +21,7 @@ step "cargo deny check"
 cargo deny check
 
 step "cargo publish --dry-run"
-cargo publish --dry-run --allow-dirty
+# In the shared target folder, the dry run makes the next build keep a stale binary.
+cargo publish --dry-run --allow-dirty --target-dir target/publish-check
 
 printf '\n=== PASS: every gate is green\n'

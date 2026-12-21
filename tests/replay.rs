@@ -2938,11 +2938,14 @@ async fn a_ramp_at_double_speed_ends_at_half_the_corpus_time() {
         stat("rate")
     );
 
-    let sent: Vec<f64> = rows.iter().map(|r| r[1].parse().unwrap()).collect();
-    let span = sent[15] - sent[0];
+    let planned: Vec<f64> = rows
+        .iter()
+        .map(|r| r[1].parse::<f64>().unwrap() - r[2].parse::<f64>().unwrap() / 1000.0)
+        .collect();
+    let span = planned[15] - planned[0];
     assert!(
-        (2.85..3.6).contains(&span),
-        "send span {span} s, want ~2.875"
+        (2.87..2.88).contains(&span),
+        "planned send span {span} s, want 2.875"
     );
 }
 
